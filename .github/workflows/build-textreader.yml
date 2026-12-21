@@ -1,0 +1,52 @@
+name: Build TextReader x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-textreader.yml'
+      - 'TextReader-desktop-wheel.patch'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get pinned source and apply the patch
+        shell: pwsh
+        run: |
+          git clone --branch TextReader_V1.02 --depth 1 https://github.com/zhongyang219/TrafficMonitorPlugins.git upstream
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $commit = git -C upstream rev-parse HEAD
+          if ($commit -ne 'd02fdf60227b1354a43eea34ab363ce208d18e96') { throw "Unexpected upstream commit: $commit" }
+          git -C upstream apply --ignore-space-change "$PWD/TextReader-desktop-wheel.patch"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and verify DLL
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if (!$vsPath) { throw 'Visual Studio with x86/x64 MFC was not found' }
+          $msbuild = Join-Path $vsPath 'MSBuild\Current\Bin\MSBuild.exe'
+          & $msbuild upstream\TrafficMonitorPlugins.sln /t:TextReader /p:Configuration=Release /p:Platform=x64 /m
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dll = 'upstream\bin\x64\Release\TextReader.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL is missing' }
+          $toolsRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+          $toolset = Get-Content (Join-Path $vsPath 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') | Select-Object -First 1
+          $dumpbin = Join-Path $toolsRoot "$($toolset.Trim())\bin\Hostx64\x64\dumpbin.exe"
+          $report = & $dumpbin /headers /exports $dll | Out-String
+          if ($LASTEXITCODE -or $report -notmatch '8664 machine' -or $report -notmatch 'TMPluginGetInstance') { throw 'Expected x64 TrafficMonitor plugin' }
+          New-Item -ItemType Directory -Force output | Out-Null
+          Copy-Item $dll output\TextReader.dll
+          Copy-Item upstream\LICENSE output\LICENSE
+          (Get-FileHash $dll -Algorithm SHA256).Hash | Set-Content output\SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TextReader-x64
+          path: output/
+          if-no-files-found: error
