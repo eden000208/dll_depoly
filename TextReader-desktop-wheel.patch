@@ -1,0 +1,134 @@
+--- a/Plugins/TextReader/TextReaderItem.cpp
++++ b/Plugins/TextReader/TextReaderItem.cpp
+@@ -2,6 +2,104 @@
+ #include "TextReaderItem.h"
+ #include "DataManager.h"
+ #include "TextReader.h"
++#include <CommCtrl.h>
++#pragma comment(lib, "Comctl32.lib")
++
++namespace
++{
++    // The host's UI thread owns this mode. Only the vertical wheel is consumed.
++    HWND reader_window{};
++    HHOOK reader_mouse_hook{};
++    int wheel_remainder{};
++    constexpr UINT_PTR kReaderSubclass = 1;
++
++    LRESULT CALLBACK ReaderWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
++                                     UINT_PTR subclass_id, DWORD_PTR data);
++
++    void StopReaderWheel()
++    {
++        HWND hwnd = reader_window;
++        HHOOK hook = reader_mouse_hook;
++        reader_window = nullptr;
++        reader_mouse_hook = nullptr;
++        wheel_remainder = 0;
++        if (hook)
++            UnhookWindowsHookEx(hook);
++        if (hwnd)
++            RemoveWindowSubclass(hwnd, ReaderWindowProc, kReaderSubclass);
++    }
++
++    LRESULT CALLBACK ReaderWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
++                                     UINT_PTR subclass_id, DWORD_PTR data)
++    {
++        if (msg == WM_NCDESTROY || (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) ||
++            (msg == WM_SHOWWINDOW && !wp))
++        {
++            StopReaderWheel();
++            if (msg == WM_ACTIVATE)
++                InvalidateRect(hwnd, nullptr, FALSE);
++        }
++        return DefSubclassProc(hwnd, msg, wp, lp);
++    }
++
++    LRESULT CALLBACK ReaderMouseProc(int code, WPARAM message, LPARAM param)
++    {
++        if (code != HC_ACTION || message != WM_MOUSEWHEEL || !reader_window ||
++            GetForegroundWindow() != reader_window || !IsWindowVisible(reader_window) ||
++            !g_data.m_setting_data.mouse_wheel_read || g_data.m_boss_key_pressed ||
++            g_data.GetTextContexts().empty())
++            return CallNextHookEx(nullptr, code, message, param);
++
++        const auto& event = *reinterpret_cast<const MSLLHOOKSTRUCT*>(param);
++        const int delta = static_cast<SHORT>(HIWORD(event.mouseData));
++        if (!delta)
++            return CallNextHookEx(nullptr, code, message, param);
++
++        wheel_remainder += delta;
++        const int step = g_data.m_setting_data.mouse_wheel_read_page
++            ? g_data.m_page_step : g_data.m_setting_data.mouse_wheel_charactors;
++        while (wheel_remainder >= static_cast<int>(WHEEL_DELTA))
++        {
++            g_data.PageUp(step);
++            wheel_remainder -= WHEEL_DELTA;
++        }
++        while (wheel_remainder <= -static_cast<int>(WHEEL_DELTA))
++        {
++            g_data.PageDown(step);
++            wheel_remainder += WHEEL_DELTA;
++        }
++        InvalidateRect(reader_window, nullptr, FALSE);
++        return 1;
++    }
++
++    void StartReaderWheel(HWND hwnd)
++    {
++        if (!hwnd || GetForegroundWindow() != hwnd || !IsWindowVisible(hwnd) ||
++            GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() ||
++            !g_data.m_setting_data.mouse_wheel_read || g_data.m_boss_key_pressed ||
++            g_data.GetTextContexts().empty())
++            return;
++        if (reader_window == hwnd && reader_mouse_hook)
++            return;
++        StopReaderWheel();
++
++        if (!SetWindowSubclass(hwnd, ReaderWindowProc, kReaderSubclass, 0))
++            return;
++        HMODULE own_module{};
++        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            reinterpret_cast<LPCWSTR>(&reader_window), &own_module))
++        {
++            RemoveWindowSubclass(hwnd, ReaderWindowProc, kReaderSubclass);
++            return;
++        }
++        reader_window = hwnd;
++        reader_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, ReaderMouseProc, own_module, 0);
++        if (!reader_mouse_hook)
++            StopReaderWheel();
++    }
++}
++
+ 
+ const wchar_t* CTextReaderItem::GetItemName() const
+ {
+@@ -82,6 +180,7 @@
+     CWnd* pWnd = CWnd::FromHandle((HWND)hWnd);
+     if (type == IPluginItem::MT_LCLICKED)
+     {
++        StartReaderWheel(static_cast<HWND>(hWnd));
+         g_data.PageDown(g_data.m_page_step);
+         return 1;
+     }
+@@ -94,7 +193,8 @@
+         CTextReader::Instance().ShowContextMenu(pWnd);
+         return 1;
+     }
+-    if (g_data.m_setting_data.mouse_wheel_read)
++    if (g_data.m_setting_data.mouse_wheel_read &&
++        g_data.HasFocus() && !g_data.m_boss_key_pressed)
+     {
+         int mouse_wheel_step;
+         if (g_data.m_setting_data.mouse_wheel_read_page)
+@@ -142,6 +242,8 @@
+     else if (key == VK_SPACE)
+     {
+         g_data.m_boss_key_pressed = !g_data.m_boss_key_pressed;
++        if (g_data.m_boss_key_pressed)
++            StopReaderWheel();
+     }
+     return 0;
+ }
